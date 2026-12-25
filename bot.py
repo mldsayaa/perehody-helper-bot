@@ -1,9 +1,9 @@
 
 import os
-import sqlite3
-from datetime import datetime, timedelta, timezone
+import secrets
 from urllib.parse import urlparse
 
+import requests
 from telegram import (
     Update,
     ReplyKeyboardMarkup,
@@ -26,7 +26,12 @@ ADMIN_IDS = {
     if x.strip().isdigit()
 }
 
-DB = "bot.db"
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+REDIRECT_BASE_URL = os.getenv(
+    "REDIRECT_BASE_URL",
+    "https://perehody-helper-bot.onrender.com"
+).rstrip("/")
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -39,7 +44,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
 
 ADMIN_KEYBOARD = ReplyKeyboardMarkup(
     [
-        ["➕ Добавить участника"],
+        ["➕ Добавить участника", "🗂 Архив ссылок"],
         ["▶️ Запустить акцию", "⏭ Следующий участник"],
         ["📊 Общая статистика", "👥 Очередь участников"],
         ["⬅️ Главное меню"],
@@ -48,187 +53,156 @@ ADMIN_KEYBOARD = ReplyKeyboardMarkup(
 )
 
 
-def db():
-    return sqlite3.connect(DB)
+def api(method, table, params=None, data=None, prefer=None):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Не настроено подключение к Supabase")
 
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
 
-def init_db():
-    con = db()
-    cur = con.cursor()
+    if prefer:
+        headers["Prefer"] = prefer
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS campaign (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            link TEXT NOT NULL,
-            owner TEXT NOT NULL
-        )
-    """)
+    response = requests.request(
+        method,
+        f"{SUPABASE_URL}/rest/v1/{table}",
+        headers=headers,
+        params=params,
+        json=data,
+        timeout=20,
+    )
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS confirmations (
-            campaign_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL
-        )
-    """)
+    response.raise_for_status()
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS user_links (
-            user_id INTEGER PRIMARY KEY,
-            link TEXT
-        )
-    """)
+    if response.text:
+        return response.json()
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            name TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-
-    # Дополняем старую базу новыми полями
-    columns = [
-        row[1] for row in cur.execute(
-            "PRAGMA table_info(campaign)"
-        ).fetchall()
-    ]
-
-    if "status" not in columns:
-        cur.execute(
-            "ALTER TABLE campaign ADD COLUMN status TEXT DEFAULT 'queued'"
-        )
-
-    if "created_at" not in columns:
-        cur.execute(
-            "ALTER TABLE campaign ADD COLUMN created_at TEXT"
-        )
-
-    if "started_at" not in columns:
-        cur.execute(
-            "ALTER TABLE campaign ADD COLUMN started_at TEXT"
-        )
-
-    cur.execute("""
-        UPDATE campaign
-        SET created_at = ?
-        WHERE created_at IS NULL
-    """, (datetime.now(timezone.utc).isoformat(),))
-
-    # Убираем возможные старые повторные подтверждения
-    cur.execute("""
-        DELETE FROM confirmations
-        WHERE rowid NOT IN (
-            SELECT MIN(rowid)
-            FROM confirmations
-            GROUP BY campaign_id, user_id
-        )
-    """)
-
-    cur.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS
-        confirmation_once
-        ON confirmations(campaign_id, user_id)
-    """)
-
-    con.commit()
-    con.close()
+    return []
 
 
 def is_admin(user_id):
     return user_id in ADMIN_IDS
 
 
+def get_setting(name):
+    rows = api(
+        "GET",
+        "settings",
+        params={
+            "name": f"eq.{name}",
+            "select": "value",
+        },
+    )
+    return rows[0]["value"] if rows else None
+
+
+def set_setting(name, value):
+    api(
+        "POST",
+        "settings",
+        params={"on_conflict": "name"},
+        data={"name": name, "value": str(value)},
+        prefer="resolution=merge-duplicates,return=minimal",
+    )
+
+
 def active_campaign():
-    con = db()
-    cur = con.cursor()
-
-    cur.execute(
-        "SELECT value FROM settings WHERE name = 'active_campaign'"
+    rows = api(
+        "GET",
+        "campaign",
+        params={
+            "status": "eq.active",
+            "select": "id,link,owner,started_at",
+            "order": "id.desc",
+            "limit": "1",
+        },
     )
-    row = cur.fetchone()
-
-    if not row:
-        con.close()
-        return None
-
-    campaign_id = int(row[0])
-
-    cur.execute(
-        "SELECT id, link, owner, started_at FROM campaign WHERE id = ?",
-        (campaign_id,),
-    )
-    result = cur.fetchone()
-    con.close()
-    return result
+    return rows[0] if rows else None
 
 
 def activate_next():
-    con = db()
-    cur = con.cursor()
-
-    cur.execute("""
-        SELECT value FROM settings
-        WHERE name = 'active_campaign'
-    """)
-    old = cur.fetchone()
+    old = active_campaign()
 
     if old:
-        cur.execute("""
-            UPDATE campaign
-            SET status = 'finished'
-            WHERE id = ?
-        """, (int(old[0]),))
+        api(
+            "PATCH",
+            "campaign",
+            params={"id": f"eq.{old['id']}"},
+            data={"status": "finished"},
+            prefer="return=minimal",
+        )
 
-    cur.execute("""
-        SELECT id FROM campaign
-        WHERE status = 'queued'
-        ORDER BY id ASC
-        LIMIT 1
-    """)
-    next_campaign = cur.fetchone()
+    rows = api(
+        "GET",
+        "campaign",
+        params={
+            "status": "eq.queued",
+            "select": "id",
+            "order": "id.asc",
+            "limit": "1",
+        },
+    )
 
-    if not next_campaign:
-        cur.execute("""
-            DELETE FROM settings
-            WHERE name = 'active_campaign'
-        """)
-        con.commit()
-        con.close()
+    if not rows:
+        api(
+            "DELETE",
+            "settings",
+            params={"name": "eq.active_campaign"},
+        )
         return None
 
-    campaign_id = next_campaign[0]
-    now = datetime.now(timezone.utc).isoformat()
+    campaign_id = rows[0]["id"]
 
-    cur.execute("""
-        UPDATE campaign
-        SET status = 'active', started_at = ?
-        WHERE id = ?
-    """, (now, campaign_id))
+    api(
+        "PATCH",
+        "campaign",
+        params={"id": f"eq.{campaign_id}"},
+        data={
+            "status": "active",
+            "started_at": "now()",
+        },
+        prefer="return=minimal",
+    )
 
-    cur.execute("""
-        INSERT OR REPLACE INTO settings(name, value)
-        VALUES ('active_campaign', ?)
-    """, (str(campaign_id),))
-
-    con.commit()
-    con.close()
+    set_setting("active_campaign", campaign_id)
     return campaign_id
 
 
+def valid_market_link(link):
+    parsed = urlparse(link)
+    host = (parsed.hostname or "").lower()
+
+    return (
+        parsed.scheme == "https"
+        and (host == "yandex.ru" or host.endswith(".yandex.ru"))
+    )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("waiting_campaign", None)
+    context.user_data.clear()
 
     await update.message.reply_text(
-        "🔥 Добро пожаловать!\n\n"
+        "🔥 ДОБРО ПОЖАЛОВАТЬ В КОМАНДУ ВЗАИМОПОМОЩИ! ❤️\n\n"
         "Здесь мы помогаем друг другу собирать переходы "
-        "по ссылкам Яндекс Маркета.\n\n"
-        "Выбирай нужное действие в меню ❤️",
+        "по ссылкам Яндекс Маркета и приближаться к своим целям! 🤝\n\n"
+        "🛍 Начни с простого:\n\n"
+        "1. Нажми «Помочь участнику».\n"
+        "2. Перейди по ссылке участника.\n"
+        "3. Вернись в бот.\n\n"
+        "🎁 После перехода ты тоже сможешь добавить свою ссылку "
+        "и получить помощь от остальных участников!\n\n"
+        "Мы помогаем друг другу, потому что вместе "
+        "достигать целей намного легче! ❤️",
         reply_markup=MAIN_KEYBOARD,
     )
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Эта панель доступна только организатору.")
+        await update.message.reply_text("⛔ Доступ запрещён.")
         return
 
     await update.message.reply_text(
@@ -242,28 +216,47 @@ async def help_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not campaign:
         await update.message.reply_text(
-            "⏳ Сейчас нет активной акции.\n"
-            "Загляни немного позже ❤️",
+            "⏳ Сейчас нет активной акции. Загляни немного позже ❤️",
             reply_markup=MAIN_KEYBOARD,
         )
         return
 
-    campaign_id, link, owner, started_at = campaign
+    user_id = update.effective_user.id
+    token = secrets.token_urlsafe(24)
+
+    api(
+        "POST",
+        "redirect_links",
+        data={
+            "token": token,
+            "destination_url": campaign["link"],
+            "campaign_id": campaign["id"],
+            "visitor_id": user_id,
+        },
+        prefer="return=minimal",
+    )
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛍 Перейти в Маркет", url=link)],
-        [InlineKeyboardButton(
-            "✅ Я перешёл",
-            callback_data=f"confirm:{campaign_id}"
-        )],
+        [
+            InlineKeyboardButton(
+                "🛍 Перейти в Маркет",
+                url=f"{REDIRECT_BASE_URL}/go/{token}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "✅ Я перешёл",
+                callback_data=f"confirm:{campaign['id']}",
+            )
+        ],
     ])
 
     await update.message.reply_text(
         f"🔥 СЕЙЧАС ПОМОГАЕМ УЧАСТНИКУ!\n\n"
-        f"👤 Участник: {owner}\n\n"
+        f"👤 Участник: {campaign['owner']}\n\n"
         "1. Нажми «Перейти в Маркет».\n"
-        "2. Вернись сюда.\n"
-        "3. Нажми «Я перешёл».\n\n"
+        "2. Дождись открытия ссылки.\n"
+        "3. Вернись в бот и нажми «Я перешёл».\n\n"
         "❤️ Спасибо за взаимопомощь!",
         reply_markup=keyboard,
     )
@@ -278,38 +271,53 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     current = active_campaign()
 
-    if not current or current[0] != campaign_id:
+    if not current or current["id"] != campaign_id:
         await query.message.reply_text(
             "Эта акция уже завершена. Посмотри, кто сейчас активен ❤️"
         )
         return
 
-    con = db()
-    cur = con.cursor()
+    clicks = api(
+        "GET",
+        "clicks",
+        params={
+            "campaign_id": f"eq.{campaign_id}",
+            "visitor_id": f"eq.{user_id}",
+            "select": "id",
+            "limit": "1",
+        },
+    )
 
-    cur.execute("""
-        INSERT OR IGNORE INTO confirmations(campaign_id, user_id)
-        VALUES (?, ?)
-    """, (campaign_id, user_id))
+    if not clicks:
+        await query.message.reply_text(
+            "Сначала нажми «Перейти в Маркет», "
+            "а затем возвращайся сюда ❤️"
+        )
+        return
 
-    added = cur.rowcount == 1
+    api(
+        "POST",
+        "confirmations",
+        params={"on_conflict": "campaign_id,user_id"},
+        data={
+            "campaign_id": campaign_id,
+            "user_id": user_id,
+        },
+        prefer="resolution=ignore-duplicates,return=minimal",
+    )
 
-    cur.execute("""
-        SELECT COUNT(*) FROM confirmations
-        WHERE campaign_id = ?
-    """, (campaign_id,))
-
-    total = cur.fetchone()[0]
-    con.commit()
-    con.close()
-
-    if added:
-        message = "❤️ Спасибо! Подтверждение учтено."
-    else:
-        message = "❤️ Твоё подтверждение уже учтено!"
+    rows = api(
+        "GET",
+        "confirmations",
+        params={
+            "campaign_id": f"eq.{campaign_id}",
+            "select": "user_id",
+        },
+    )
 
     await query.message.reply_text(
-        f"{message}\nВсего подтверждений: {total}"
+        "❤️ Твоя отметка принята!\n"
+        f"Всего подтверждений: {len(rows)}"
     )
 
 
@@ -330,48 +338,123 @@ async def save_campaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
 
     if "|" not in text:
-        await update.message.reply_text(
-            "❗ Используй формат:\nИмя | ссылка"
-        )
+        await update.message.reply_text("❗ Формат: Имя | ссылка")
         return
 
     owner, link = [part.strip() for part in text.split("|", 1)]
 
-    parsed = urlparse(link)
-    if (
-        not owner
-        or parsed.scheme != "https"
-        or not parsed.netloc
-        or "yandex.ru" not in parsed.netloc
-    ):
+    if not owner or not valid_market_link(link):
         await update.message.reply_text(
-            "❗ Проверь имя и ссылку Яндекс Маркета.\n"
-            "Нужна полная ссылка, начинающаяся с https://"
+            "❗ Проверь имя и ссылку. Нужна полная ссылка Яндекс Маркета."
         )
         return
 
-    con = db()
-    cur = con.cursor()
-
-    cur.execute("""
-        INSERT INTO campaign(owner, link, status, created_at)
-        VALUES (?, ?, 'queued', ?)
-    """, (
-        owner,
-        link,
-        datetime.now(timezone.utc).isoformat(),
-    ))
-
-    con.commit()
-    con.close()
+    api(
+        "POST",
+        "campaign",
+        data={
+            "owner": owner,
+            "link": link,
+            "status": "queued",
+        },
+        prefer="return=minimal",
+    )
 
     context.user_data.pop("waiting_campaign", None)
 
     await update.message.reply_text(
-        f"✅ Участник добавлен в очередь!\n\n"
-        f"👤 {owner}\n"
-        "Статус: ожидает запуска.",
+        f"✅ Участник добавлен!\n\n👤 {owner}\nСтатус: ожидает запуска.",
         reply_markup=ADMIN_KEYBOARD,
+    )
+
+
+async def show_archive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    rows = api(
+        "GET",
+        "user_links",
+        params={
+            "status": "eq.pending",
+            "select": "id,owner,link,username",
+            "order": "submitted_at.asc",
+            "limit": "20",
+        },
+    )
+
+    if not rows:
+        await update.message.reply_text("📭 Архив пока пуст.")
+        return
+
+    for item in rows:
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "➕ Добавить в список участников",
+                    callback_data=f"archive:{item['id']}",
+                )
+            ]
+        ])
+
+        await update.message.reply_text(
+            f"👤 {item['owner']}\n"
+            f"🔗 {item['link']}\n"
+            f"Username: @{item['username'] or 'не указан'}",
+            reply_markup=keyboard,
+        )
+
+
+async def select_archive_link(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user.id):
+        return
+
+    link_id = int(query.data.split(":")[1])
+
+    rows = api(
+        "GET",
+        "user_links",
+        params={
+            "id": f"eq.{link_id}",
+            "status": "eq.pending",
+            "select": "id,owner,link",
+            "limit": "1",
+        },
+    )
+
+    if not rows:
+        await query.message.reply_text("Эта ссылка уже обработана.")
+        return
+
+    item = rows[0]
+
+    api(
+        "POST",
+        "campaign",
+        data={
+            "owner": item["owner"],
+            "link": item["link"],
+            "status": "queued",
+        },
+        prefer="return=minimal",
+    )
+
+    api(
+        "PATCH",
+        "user_links",
+        params={"id": f"eq.{link_id}"},
+        data={"status": "selected"},
+        prefer="return=minimal",
+    )
+
+    await query.message.reply_text(
+        f"✅ {item['owner']} добавлен в список участников!"
     )
 
 
@@ -381,24 +464,24 @@ async def start_campaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if active_campaign():
         await update.message.reply_text(
-            "⚠️ Сейчас уже идёт акция.\n"
-            "Чтобы переключить участника, нажми «⏭ Следующий участник»."
+            "⚠️ Сейчас уже идёт акция. "
+            "Для переключения нажми «Следующий участник»."
         )
         return
 
     result = activate_next()
 
     if not result:
-        await update.message.reply_text("📭 Очередь пока пуста.")
+        await update.message.reply_text("📭 Пока нет участников для запуска.")
         return
 
     campaign = active_campaign()
 
     await update.message.reply_text(
         f"🔥 Акция запущена!\n\n"
-        f"👤 Участник: {campaign[2]}\n"
-        "⏳ Время акции: до 24 часов.\n"
-        "Переключение выполняет администратор вручную."
+        f"👤 Участник: {campaign['owner']}\n"
+        "⏳ Ориентир — до 24 часов.\n"
+        "Переключение выполняется вручную."
     )
 
 
@@ -410,8 +493,7 @@ async def next_campaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not result:
         await update.message.reply_text(
-            "📭 Следующих участников нет.\n"
-            "Текущая акция завершена, очередь пуста."
+            "📭 Следующих участников нет. Текущая акция завершена."
         )
         return
 
@@ -420,7 +502,7 @@ async def next_campaign(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"⏭ Предыдущая акция завершена.\n\n"
         f"🔥 Теперь помогаем участнику:\n"
-        f"👤 {campaign[2]}"
+        f"👤 {campaign['owner']}"
     )
 
 
@@ -428,38 +510,53 @@ async def general_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
 
-    con = db()
-    cur = con.cursor()
+    campaigns = api(
+        "GET",
+        "campaign",
+        params={
+            "select": "id,owner,status",
+            "order": "id.asc",
+        },
+    )
 
-    cur.execute("""
-        SELECT c.id, c.owner, c.status, COUNT(x.user_id)
-        FROM campaign c
-        LEFT JOIN confirmations x ON x.campaign_id = c.id
-        GROUP BY c.id
-        ORDER BY c.id
-    """)
-
-    rows = cur.fetchall()
-    con.close()
-
-    if not rows:
+    if not campaigns:
         await update.message.reply_text("📭 Участников пока нет.")
         return
 
     lines = ["📊 ОБЩАЯ СТАТИСТИКА\n"]
 
-    for campaign_id, owner, status, count in rows:
-        if status == "active":
-            state = "🟢 Активная"
-        elif status == "finished":
-            state = "⚫ Завершена"
-        else:
-            state = "🕓 В очереди"
+    for campaign in campaigns:
+        cid = campaign["id"]
+
+        clicks = api(
+            "GET",
+            "clicks",
+            params={
+                "campaign_id": f"eq.{cid}",
+                "select": "id",
+            },
+        )
+
+        confirmations = api(
+            "GET",
+            "confirmations",
+            params={
+                "campaign_id": f"eq.{cid}",
+                "select": "user_id",
+            },
+        )
+
+        states = {
+            "active": "🟢 Активная",
+            "finished": "⚫ Завершена",
+            "queued": "🕓 Ожидает запуска",
+        }
 
         lines.append(
-            f"👤 {owner}\n"
-            f"Подтверждений: {count}\n"
-            f"Статус: {state}\n"
+            f"👤 {campaign['owner']}\n"
+            f"Кликов: {len(clicks)}\n"
+            f"Подтверждений: {len(confirmations)}\n"
+            f"Статус: {states.get(campaign['status'], campaign['status'])}\n"
         )
 
     await update.message.reply_text("\n".join(lines))
@@ -469,26 +566,24 @@ async def show_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
 
-    con = db()
-    cur = con.cursor()
-
-    cur.execute("""
-        SELECT owner, status FROM campaign
-        WHERE status = 'queued'
-        ORDER BY id
-    """)
-
-    rows = cur.fetchall()
-    con.close()
+    rows = api(
+        "GET",
+        "campaign",
+        params={
+            "status": "eq.queued",
+            "select": "owner",
+            "order": "id.asc",
+        },
+    )
 
     if not rows:
-        await update.message.reply_text("📭 Очередь пуста.")
+        await update.message.reply_text("📭 Список ожидающих пуст.")
         return
 
-    lines = ["👥 ОЧЕРЕДЬ УЧАСТНИКОВ\n"]
+    lines = ["👥 УЧАСТНИКИ, ОЖИДАЮЩИЕ ЗАПУСКА\n"]
 
-    for number, (owner, _) in enumerate(rows, start=1):
-        lines.append(f"{number}. {owner}")
+    for number, item in enumerate(rows, start=1):
+        lines.append(f"{number}. {item['owner']}")
 
     await update.message.reply_text("\n".join(lines))
 
@@ -496,41 +591,74 @@ async def show_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def my_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
-    con = db()
-    cur = con.cursor()
-
-    cur.execute("""
-        SELECT COUNT(*) FROM confirmations
-        WHERE user_id = ?
-    """, (user_id,))
-
-    count = cur.fetchone()[0]
-    con.close()
+    rows = api(
+        "GET",
+        "confirmations",
+        params={
+            "user_id": f"eq.{user_id}",
+            "select": "campaign_id",
+        },
+    )
 
     await update.message.reply_text(
         f"📊 Твоя статистика\n\n"
-        f"Подтверждений помощи: {count}"
+        f"Подтверждений помощи: {len(rows)}"
     )
 
 
 async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
-    user_id = update.effective_user.id
+    text = update.message.text.strip()
+    user = update.effective_user
+    user_id = user.id
 
     if context.user_data.get("waiting_campaign"):
         if not is_admin(user_id):
-            context.user_data.pop("waiting_campaign", None)
+            context.user_data.clear()
             return
         await save_campaign(update, context)
+        return
+
+    if context.user_data.get("waiting_link"):
+        if not valid_market_link(text):
+            await update.message.reply_text(
+                "❗ Пришли полную ссылку Яндекс Маркета, "
+                "начинающуюся с https://"
+            )
+            return
+
+        owner = user.full_name
+
+        api(
+            "POST",
+            "user_links",
+            data={
+                "user_id": user_id,
+                "username": user.username,
+                "owner": owner,
+                "link": text,
+                "status": "pending",
+            },
+            prefer="return=minimal",
+        )
+
+        context.user_data.pop("waiting_link", None)
+
+        await update.message.reply_text(
+            "❤️ Твоя ссылка сохранена в архиве!\n"
+            "Организатор сможет выбрать её для запуска акции.",
+            reply_markup=MAIN_KEYBOARD,
+        )
         return
 
     if text == "🛍 Помочь участнику":
         await help_member(update, context)
 
     elif text == "🔗 Моя ссылка":
+        context.user_data["waiting_link"] = True
         await update.message.reply_text(
-            "🔗 Пришли свою ссылку организатору, "
-            "чтобы тебя добавили в очередь."
+            "🔗 Пришли свою ссылку на Яндекс Маркет.\n\n"
+            "Она сохранится в архиве, и организатор сможет "
+            "выбрать её для акции."
         )
 
     elif text == "📊 Моя статистика":
@@ -540,17 +668,19 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "📖 ПРАВИЛА ГРУППЫ\n\n"
             "1. Помогаем участнику, который сейчас активен.\n"
-            "2. После перехода возвращаемся в бот и нажимаем "
-            "«Я перешёл».\n"
-            "3. Не нажимаем подтверждение повторно.\n"
-            "4. Уважаем очередь и друг друга.\n"
-            "5. Подтверждение в боте — это отметка участника, "
-            "а не проверка фактического перехода Маркетом.\n\n"
+            "2. Сначала нажимаем «Перейти в Маркет».\n"
+            "3. Затем возвращаемся в бот и нажимаем «Я перешёл».\n"
+            "4. Повторные подтверждения не учитываются.\n"
+            "5. Отметка подтверждает открытие ссылки через наш "
+            "переходник, но не гарантирует, что Яндекс засчитал переход.\n\n"
             "❤️ Помогаем честно!"
         )
 
     elif text == "➕ Добавить участника":
         await add_campaign(update, context)
+
+    elif text == "🗂 Архив ссылок":
+        await show_archive(update, context)
 
     elif text == "▶️ Запустить акцию":
         await start_campaign(update, context)
@@ -565,6 +695,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_queue(update, context)
 
     elif text == "⬅️ Главное меню":
+        context.user_data.clear()
         await update.message.reply_text(
             "Главное меню ❤️",
             reply_markup=MAIN_KEYBOARD,
@@ -575,13 +706,21 @@ def main():
     if not TOKEN:
         raise RuntimeError("Не задан секрет BOT_TOKEN")
 
-    init_db()
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Не заданы настройки Supabase")
 
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CallbackQueryHandler(confirm, pattern=r"^confirm:\d+$"))
+
+    app.add_handler(
+        CallbackQueryHandler(confirm, pattern=r"^confirm:\d+$")
+    )
+    app.add_handler(
+        CallbackQueryHandler(select_archive_link, pattern=r"^archive:\d+$")
+    )
+
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text)
     )
