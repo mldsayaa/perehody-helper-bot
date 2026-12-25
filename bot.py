@@ -1,5 +1,6 @@
 
 import os
+import asyncio
 import secrets
 from urllib.parse import urlparse
 
@@ -236,11 +237,35 @@ async def help_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prefer="return=minimal",
     )
 
-    keyboard = InlineKeyboardMarkup([
+    market_url = f"{REDIRECT_BASE_URL}/go/{token}"
+
+    market_keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "🛍 Перейти в Маркет",
-                url=f"{REDIRECT_BASE_URL}/go/{token}",
+                url=market_url,
+            )
+        ]
+    ])
+
+    message = await update.message.reply_text(
+        f"🔥 СЕЙЧАС ПОМОГАЕМ УЧАСТНИКУ!\n\n"
+        f"👤 Участник: {campaign['owner']}\n\n"
+        "1. Нажми «Перейти в Маркет».\n"
+        "2. Дождись открытия ссылки.\n"
+        "3. Вернись в бот.\n\n"
+        "⏳ Через 5 секунд появится кнопка подтверждения.\n\n"
+        "❤️ Спасибо за взаимопомощь!",
+        reply_markup=market_keyboard,
+    )
+
+    await asyncio.sleep(5)
+
+    confirm_keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🛍 Перейти в Маркет",
+                url=market_url,
             )
         ],
         [
@@ -251,15 +276,12 @@ async def help_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ],
     ])
 
-    await update.message.reply_text(
-        f"🔥 СЕЙЧАС ПОМОГАЕМ УЧАСТНИКУ!\n\n"
-        f"👤 Участник: {campaign['owner']}\n\n"
-        "1. Нажми «Перейти в Маркет».\n"
-        "2. Дождись открытия ссылки.\n"
-        "3. Вернись в бот и нажми «Я перешёл».\n\n"
-        "❤️ Спасибо за взаимопомощь!",
-        reply_markup=keyboard,
-    )
+    try:
+        await message.edit_reply_markup(
+            reply_markup=confirm_keyboard
+        )
+    except Exception as error:
+        print(f"Не удалось обновить кнопки: {error}")
 
 
 async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
