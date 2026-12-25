@@ -57,7 +57,10 @@ def go_to_market(token):
             f"{SUPABASE_URL}/rest/v1/clicks",
             headers={
                 **supabase_headers(),
-                "Prefer": "return=minimal",
+                "Prefer": "resolution=ignore-duplicates,return=minimal",
+            },
+            params={
+                "on_conflict": "campaign_id,visitor_id",
             },
             json=click,
             timeout=10,
@@ -65,9 +68,13 @@ def go_to_market(token):
 
         return redirect(item["destination_url"], code=302)
 
-    except requests.RequestException:
+    except requests.RequestException as error:
+        app.logger.exception("Ошибка переходника: %s", error)
         abort(503, "Не удалось записать переход. Попробуй ещё раз.")
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 10000)))
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", 10000))
+    )
