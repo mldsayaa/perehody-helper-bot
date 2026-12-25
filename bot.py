@@ -34,6 +34,8 @@ REDIRECT_BASE_URL = os.getenv(
     "https://perehody-helper-bot.onrender.com"
 ).rstrip("/")
 
+GROUP_URL = "https://t.me/pomoshhhhp"
+
 # Главное меню — БЕЗ кнопки добавления ссылки
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -306,7 +308,6 @@ async def help_member(
         reply_markup=market_keyboard,
     )
 
-    # Запускаем таймер отдельно, не задерживая обработку сообщений
     context.application.create_task(
         send_confirm_message(
             context.bot,
@@ -375,10 +376,8 @@ async def confirm(
         },
     )
 
-    # Разрешаем добавить свою ссылку только этому пользователю
     context.user_data["can_submit_link"] = True
 
-    # Кнопка добавления ссылки появляется только теперь
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
@@ -741,7 +740,7 @@ async def my_stats(
     )
 
 
-# Сохранение ссылки участника
+# Сохранение ссылки участника + приглашение в группу
 async def save_user_link(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
@@ -764,6 +763,7 @@ async def save_user_link(
         )
         return
 
+    # Сохраняем ссылку в Supabase
     api(
         "POST",
         "user_links",
@@ -780,6 +780,7 @@ async def save_user_link(
     context.user_data.pop("waiting_link", None)
     context.user_data["can_submit_link"] = False
 
+    # Первое сообщение — ссылка сохранена
     await update.message.reply_text(
         "🎉 ТВОЯ ССЫЛКА УЖЕ В КОМАНДЕ! ❤️\n\n"
         "Всё готово! Твоя ссылка сохранена.\n\n"
@@ -788,6 +789,31 @@ async def save_user_link(
         "🔥 Вместе помогаем — вместе достигаем!\n\n"
         "❤️ Теперь очередь команды поддержать тебя!",
         reply_markup=MAIN_KEYBOARD,
+    )
+
+    # Второе сообщение — приглашение в группу
+    group_keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "❤️ ВСТУПИТЬ В НАШУ ГРУППУ",
+                url=GROUP_URL,
+            )
+        ]
+    ])
+
+    await update.message.reply_text(
+        "🎉 ТЫ ТЕПЕРЬ ЧАСТЬ НАШЕЙ КОМАНДЫ! ❤️\n\n"
+        "🔥 Твоя ссылка сохранена! Теперь пришло время получать поддержку!\n\n"
+        "🤝 Присоединяйся к нашей группе, знакомься с участниками, "
+        "общайся и помогай друг другу получать переходы!\n\n"
+        "🛍 У нас главное — взаимопомощь, а не просто цифры!\n\n"
+        "⚠️ ВАЖНО!\n"
+        "🚫 Рассылки и рекламный спам запрещены!\n"
+        "❤️ Только живое общение, взаимная поддержка "
+        "и помощь друг другу!\n\n"
+        "🔥 Чем больше нас — тем сильнее наша команда!\n\n"
+        "👇 ЖДЁМ ТЕБЯ В НАШЕЙ КОМАНДЕ!",
+        reply_markup=group_keyboard,
     )
 
 
